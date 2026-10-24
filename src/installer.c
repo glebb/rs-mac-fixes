@@ -104,6 +104,8 @@ static int vdf_next(const char *text, size_t *pos, const char *key, char *out, s
     return 1;
 }
 
+// Only the first 64 KB: Steam's .vdf/.acf files are far smaller (a library list lists every
+// installed app, so a huge one could in theory cut off later libraries).
 static char *read_text(const char *path) {
     FILE *f = fopen(path, "r");
     if (!f) return NULL;

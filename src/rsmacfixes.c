@@ -174,6 +174,8 @@ static const char PATH_MD5_ORIG[] = "554889e553504889f04889fbbeffffffff4889c7e8a
 typedef void *(*intern_fn)(const char *, int);
 typedef int (*release_fn)(void *);
 
+// Direct-mapped: paths whose hashes share a slot evict each other. Not yet measured whether a 2- or
+// 4-way layout would raise the hit rate (the stats line shows hits and misses).
 #define SLOTS 1024
 static struct {
     char *s;
@@ -188,6 +190,11 @@ static unsigned long g_installed, g_frames;  // packages per frame (below)
 // The game's own lock protocol: lock, owner + depth fields at 0x40/0x48, unlock.
 // Also drops the cache if the game has created a new path table since it was filled: the old
 // objects went with the old table (they are forgotten, not released).
+// Unverified: a new table allocated at the old table's address would go unnoticed, and a hit
+// would then hand out a freed object. Whether the game ever recreates the table is not known;
+// the "path table recreated" log line would show it.
+// Unverified: path_unlock only decrements the depth field and leaves the owner at 0x40 as is.
+// That is right only if the game's own unlock does the same; not yet checked in its code.
 static pthread_mutex_t *path_lock(void) {
     pthread_mutex_t *m = *(pthread_mutex_t **)(PATH_LOCK_PTR + g_slide);
     pthread_mutex_lock(m);
@@ -336,6 +343,8 @@ static const key_fix KEY_FIXES[] = {
 };
 #define NKEYFIXES (sizeof KEY_FIXES / sizeof KEY_FIXES[0])
 
+// Runs for the whole session (a check every 100 ms is cheap). It could stop once the entries
+// have stayed in place for a while, but when the game rebuilds the table is not known.
 static void *keys(void *arg) {
     (void)arg;
     int noted[NKEYFIXES] = {0};
@@ -466,6 +475,12 @@ static void *worker(void *arg) {
     void **table = (void **)(TABLE_PTR + g_slide);
     pthread_mutex_t **lock = (pthread_mutex_t **)(LOCK_PTR + g_slide);
     logline("code decrypted; table %p lock %p", *table, (void *)*lock);
+    // Unverified: holding the lock keeps the sites consistent only if the game computes the hash
+    // while it holds the lock too. If it hashes first, a thread could insert with the old hash
+    // after the patch, and its number would then not be found or removed. The three sites are
+    // also written one after another, and without the lock in the first case below. Low risk in
+    // practice (this runs before the game parses any JSON), but not checked in the game's code.
+    // The lock is also taken without the owner and depth fields that path_lock sets.
     if (!*lock) {
         // Table not created yet, so no number exists yet: patch before the first insert.
         patch_all();

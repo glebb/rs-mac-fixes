@@ -155,3 +155,32 @@ missing log with the fixes installed means dyld didn't load it.
 architectures, `__TEXT` size, non-system libraries it loads, code signature, whether the
 installed library matches the installer's, its version against the one the load command requires, quarantine attributes, settings and the last 64 KB of
 the log, with `$HOME` replaced by `~`.
+
+## Open questions
+
+Points from a code review that could not be settled from the source alone. None has been seen
+to cause a problem; each is marked "Unverified" in the code.
+
+- **JSON hash patch while the game runs.** The sites are patched under the table's lock, with
+  the table empty. That is enough only if the game computes the hash while holding the same
+  lock; if it hashes before locking, a thread could insert a number with the old hash after the
+  patch, and the number would then not be found or removed. The three sites are also written one
+  after another (and without the lock if the table doesn't exist yet). The risk is low, since
+  this happens before the game parses any JSON. To settle: check in the disassembly of
+  `0x1000f8f10` where the lock is taken relative to the hash.
+- **Path table recreated at the same address.** The MD5 cache is dropped when the path table
+  pointer changes. A new table allocated at the old address would go unnoticed, and a cache hit
+  would then return a freed object. It is not known whether the game ever recreates the table;
+  the log line "path table recreated" would show it.
+- **The game's lock fields.** `path_lock`/`path_unlock` set the owner (`+0x40`) and depth
+  (`+0x48`) fields as the game does when locking, but unlocking only decrements the depth. The
+  JSON table lock is taken without either field. Both are right only if the game's own unlock
+  leaves the owner as is and nothing checks the fields; not yet checked.
+
+Possible improvements, not measured:
+
+- The MD5 cache is direct-mapped (1024 slots, one path each), so paths sharing a slot evict
+  each other. A 2- or 4-way layout may raise the hit rate; the stats line in the log shows hits
+  and misses to compare.
+- The End-key check runs every 100 ms for the whole session. It could stop once the entry has
+  stayed in place, if the game is known not to rebuild the table later.
