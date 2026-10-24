@@ -7,6 +7,9 @@ macOS 10.15. On older macOS, use v1.0.4 or later: earlier versions didn't load t
 - **Much faster startup with lots of DLC or custom songs.** With about 2,400 songs, the game
   spent about two minutes enumerating them every time it started. With the fixes it takes
   about 25 seconds.
+- **Fewer hitches when a song starts and during play.** The screen used to freeze for
+  20–130 ms at a time, several times as a song started and now and then during it. In a test
+  of the same song start, that went from 10 such freezes to none.
 - **End works in the song list.** It jumps to the last song, as Home jumps to the first. Before,
   it did nothing.
 - **Space works in the song search**, so you can search for "black sabbath". Before, spaces
@@ -109,6 +112,13 @@ Startup had three problems, each worse the more songs you have:
 
 Mounting faster also meant keeping more song files open at once than macOS allows a game by
 default (256), so the fixes raise that limit; otherwise songs would go missing from the list.
+
+The hitches during play came from thread priorities. The game hands part of each frame's work
+to a group of helper threads and waits for them. It asks for those threads to run at a low
+priority, which on Windows still lets them run as soon as a processor is free. On macOS the
+same request puts them at the very bottom of the scheduler, where a woken thread can wait
+over a tenth of a second before it runs, and the screen waits with it. The fixes give those
+threads the normal priority instead.
 
 The keyboard problems were gaps in the game's key tables. macOS's End key had no entry in the
 table the menus use. The game's own keyboard, which the song search and the Guitarcade menus

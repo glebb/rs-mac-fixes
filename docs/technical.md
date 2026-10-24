@@ -108,6 +108,55 @@ installs:
 | + path MD5 cache | 105 s |
 | + several archives per frame, open-file limit raised | ~24 s |
 
+## Song play: Floodgate thread priority
+
+Hitches of 20–130 ms, several as a song starts and some during play, were the render thread
+waiting for the engine's job system (Gamebryo Floodgate: a submit thread and seven workers).
+
+The render path waits for a Floodgate task with a yield loop (`0x100f88170`, `pthread_yield_np`)
+while the task's state (`+0x34`) is 1 (handed to the workers) or 2 (running); 3 is done. During
+a long wait the worker pool (manager `[0x10191e788]`, pool `manager+0x80`) was empty and not
+paused, and the manager's count of pending wake-ups for the submit thread (`manager+0xa0`) stayed
+at 2: the submit thread had been signalled but did not run. When it did, its jobs finished within
+1–2 ms. No thread used CPU and no file was read during the waits.
+
+The submit and worker threads run at priority 1. The engine's thread class sets priority in
+`0x101313170` from the table at `0x10142d3f0` (3071, 3069, 2302, 1535, 768, 1, 0), passed
+unchanged to `pthread_setschedparam`. macOS rejects the first five (`EINVAL` above 63; those threads
+keep the default 31) but accepts 1 and 0, the bottom of the scheduler, where a woken thread can wait
+behind everything else. The Floodgate threads get 1.
+
+Fix: the library interposes `pthread_setschedparam`. A call that returns to `0x1013131c9` (the
+call at `0x1013131c4` in that function, whose bytes are checked at the time of the call, so the
+code is decrypted by then) with a priority below 31 gets 31. Other callers are untouched, e.g. `0x10098b1af`, which sets two threads to `SCHED_FIFO`
+priority 1 (they show as `1R` in `ps -M`). The stats line in the log counts the raised threads
+(8 on the tested build).
+
+Measured with test instrumentation (a hook on the yield loop logging each render-thread wait
+over 20 ms), same song started from the menu, Apple Silicon:
+
+| Floodgate priority | Waits > 20 ms, first ~60 s of the song | Longest |
+|---|---|---|
+| 1 (as the game sets it) | 10 (within 7 s of the start) | 135 ms |
+| 31 | 0 | – |
+
+How it was found: frame times from a wrapped `CVDisplayLink` output callback; stack samples of
+the render thread during frames over 25 ms (`thread_get_state` and the frame-pointer chain), which
+all ended in the yield loop; then the waited-on task, its state and the pool's fields read
+during each wait. Timing file calls (`fopen`/`fread`/`read`) ruled out disk reads.
+
+Not fixed, for reference:
+
+- The game's main code runs in Rosetta's JIT (no AOT cache, as `__text` is encrypted on disk).
+  New code paths are translated the first time they run, which may add to the cost of the first
+  frames of a song.
+- The display link follows the built-in display: `CVDisplayLinkSetCurrentCGDisplayFromOpenGLContext`
+  picks display 1 on Apple Silicon, so on a 75 Hz external monitor the game renders at 60 Hz.
+  Moving the link to the window's display while the game ran hung the game once (render thread in a
+  condition wait in `0xccac0d`); not pursued.
+- The loader threads (Preloader, AssetLoader) poll with `usleep(10000)`; shortening that to 1 ms
+  did not change the waits.
+
 ## Keyboard
 
 Cocoa `keyDown:` (`0x100184b20`) posts (type, keyCode, character) to a queue drained each frame

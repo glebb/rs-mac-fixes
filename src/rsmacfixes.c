@@ -17,6 +17,10 @@
 // 4. Mounted archives stay open for a while; with many mounted per frame the game would exceed
 //    the 256 open files that launchd allows by default and skip songs, so the limit is raised.
 //
+// Hitches during play: the engine sets its job-system threads (Floodgate) to priority 1, the bottom of
+// macOS's scheduler, and the render thread then waits up to ~130 ms for them to be scheduled. Those
+// requests are raised to the default priority (see my_setschedparam).
+//
 // Keyboard: End in menus (see keys()), and space, Enter, Esc, arrows and other keys for code that
 // reads the game keyboard, such as the song search and the Scale Racer menu (see set_key).
 //
@@ -185,6 +189,7 @@ static struct {
 static void *g_cache_table;  // the path table the cached objects belong to
 static unsigned long g_hits, g_misses;
 static unsigned long g_installed, g_frames;  // packages per frame (below)
+static unsigned long g_prio_raised;         // thread priorities (below)
 #define COUNT(x) __atomic_fetch_add(&(x), 1, __ATOMIC_RELAXED)
 
 // The game's own lock protocol: lock, owner + depth fields at 0x40/0x48, unlock.
@@ -271,11 +276,11 @@ static void *stats(void *arg) {
     unsigned long last = (unsigned long)-1;
     for (int i = 0; i < 30; i++) {
         sleep(10);
-        unsigned long now = g_hits + g_misses + g_installed + g_frames;
+        unsigned long now = g_hits + g_misses + g_installed + g_frames + g_prio_raised;
         if (now == last) continue;  // only when something changed
         last = now;
-        logline("path MD5 cache: %lu hits, %lu misses; packages: %lu in %lu batched frames", g_hits,
-                g_misses, g_installed, g_frames);
+        logline("path MD5 cache: %lu hits, %lu misses; packages: %lu in %lu batched frames; threads raised "
+                "to default priority: %lu", g_hits, g_misses, g_installed, g_frames, g_prio_raised);
     }
     return NULL;
 }
@@ -323,6 +328,36 @@ static void batch_install_step_install(void) {
     logline("packages per frame: call at 0x%llx redirected (budget %.0f ms): %s", CALL_INSTALL_STEP,
             g_budget * 1000, r ? "FAILED" : "ok");
 }
+
+// ---------------------------------------------------------------- thread priorities
+
+// The engine's thread class sets a thread's priority (0x101313170) by passing a value from the table
+// at 0x10142d3f0 (3071, 3069, 2302, 1535, 768, 1, 0) straight to pthread_setschedparam. macOS rejects
+// the first five (EINVAL above 63), so those threads keep the default 31, but accepts 1 and 0, the
+// bottom of the scheduler. The Floodgate job threads (submit + workers) get 1. Each frame the render
+// thread waits for Floodgate tasks (spinning at 0x100f88170); a woken submit thread at priority 1 can
+// sit unscheduled for 20-130 ms, and the frame with it. Requests from that call site below the default
+// are raised to it; other callers (audio threads set to real-time elsewhere) are left alone.
+// The call site is checked when it calls, so its code is decrypted by then, however early that is.
+#define CALL_SETPRIO 0x1013131c4ULL  // call pthread_setschedparam in the thread class's SetPriority
+static const char CALL_SETPRIO_ORIG[] = "e8d32e0d00";
+#define DEFAULT_PRIO 31
+static volatile int g_prio_fix;  // set in init for a known game build, unless disabled
+
+static int my_setschedparam(pthread_t t, int policy, const struct sched_param *p) {
+    static const site sp = {"set priority call", CALL_SETPRIO, CALL_SETPRIO_ORIG, ""};
+    if (!g_prio_fix || !p || p->sched_priority >= DEFAULT_PRIO ||
+        (uintptr_t)__builtin_return_address(0) != CALL_SETPRIO + 5 + g_slide || !matches(&sp))
+        return pthread_setschedparam(t, policy, p);
+    struct sched_param q = *p;
+    q.sched_priority = DEFAULT_PRIO;
+    COUNT(g_prio_raised);
+    return pthread_setschedparam(t, policy, &q);
+}
+
+__attribute__((used, section("__DATA,__interpose"))) static const struct {
+    const void *replacement, *original;
+} INTERPOSE[] = {{(const void *)my_setschedparam, (const void *)pthread_setschedparam}};
 
 // ---------------------------------------------------------------- keyboard tables
 
@@ -605,6 +640,7 @@ __attribute__((constructor)) static void init(void) {
     }
     g_slide = (intptr_t)h - (intptr_t)0x100000000;
     logline("loaded; image at %p", (void *)h);
+    g_prio_fix = 1;
     pthread_t t;
     pthread_create(&t, NULL, worker, NULL);
     pthread_detach(t);
