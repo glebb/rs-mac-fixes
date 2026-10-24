@@ -92,18 +92,18 @@ static void logline(const char *fmt, ...) {
     vsnprintf(msg, sizeof msg, fmt, ap);
     va_end(ap);
     time_t now = time(NULL);
+    struct tm tm;
     char ts[32];
-    strftime(ts, sizeof ts, "%Y-%m-%d %H:%M:%S", localtime(&now));
+    strftime(ts, sizeof ts, "%Y-%m-%d %H:%M:%S", localtime_r(&now, &tm));  // called from several threads
     fprintf(g_log, "%s +%.3fs %s\n", ts, elapsed(), msg);
 }
 
+static unsigned nibble(char c) { return c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10; }
+
+// Cheap enough to run on every poll of the startup wait (no sscanf).
 static size_t unhex(const char *h, uint8_t *out) {
     size_t n = 0;
-    for (; h[0] && h[1]; h += 2) {
-        unsigned b;
-        sscanf(h, "%2x", &b);
-        out[n++] = (uint8_t)b;
-    }
+    for (; h[0] && h[1]; h += 2) out[n++] = (uint8_t)(nibble(h[0]) << 4 | nibble(h[1]));
     return n;
 }
 
@@ -297,7 +297,8 @@ static void batch_install_step(void *self) {
     double t0 = elapsed();
     do {
         step(self);
-        COUNT(g_installed);
+        // The step that finds the list empty clears the flag and installs nothing.
+        if (*((volatile uint8_t *)self + INSTALLING_FLAG)) COUNT(g_installed);
     } while (*((volatile uint8_t *)self + INSTALLING_FLAG) && elapsed() - t0 < g_budget);
 }
 
@@ -432,7 +433,8 @@ static void *worker(void *arg) {
     const site md5 = {"path MD5", FN_PATH_MD5, PATH_MD5_ORIG, ""};
     const site step = {"install step call", CALL_INSTALL_STEP, CALL_INSTALL_STEP_ORIG, ""};
     int ready = 0;
-    for (int i = 0; i < 300000 && !ready; i++) {  // up to ~60 s
+    // A deadline rather than a count of polls: usleep often sleeps longer than asked.
+    for (double end = elapsed() + 60; !ready && elapsed() < end;) {
         ready = matches(&md5) && matches(&step);
         for (size_t k = 0; k < NSITES; k++) ready &= matches(&SITES[k]);
         if (!ready) usleep(200);
@@ -491,7 +493,7 @@ static int known_image(const struct mach_header *h) {
         const struct segment_command_64 *sc = (const void *)p;
         if (sc->cmd != LC_SEGMENT_64) continue;
         for (int k = 0; k < 2; k++) {
-            if (strcmp(sc->segname, want[k].name) || sc->vmaddr != want[k].vmaddr) continue;
+            if (strncmp(sc->segname, want[k].name, sizeof sc->segname) || sc->vmaddr != want[k].vmaddr) continue;
             if (k == 0 && sc->vmsize != want[k].vmsize) return 0;
             if (k == 1 && sc->vmaddr + sc->vmsize < 0x101949598) return 0;
             found |= 1 << k;
@@ -559,6 +561,12 @@ __attribute__((constructor)) static void init(void) {
     if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
         rlim_t old = rl.rlim_cur, want = 10240;
         if (rl.rlim_max != RLIM_INFINITY && rl.rlim_max < want) want = rl.rlim_max;
+        // setrlimit refuses more than the per-process maximum, which can be below 10240.
+        int maxproc = 0;
+        n = sizeof maxproc;
+        if (sysctlbyname("kern.maxfilesperproc", &maxproc, &n, NULL, 0) == 0 && maxproc > 0 &&
+            (rlim_t)maxproc < want)
+            want = (rlim_t)maxproc;
         if (want > old) {
             rl.rlim_cur = want;
             int r = setrlimit(RLIMIT_NOFILE, &rl);

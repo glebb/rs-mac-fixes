@@ -13,8 +13,10 @@ the folder; `--game` sets it directly. It refuses to install or uninstall while 
 
 The executable is not code signed, so the installer adds an `LC_LOAD_WEAK_DYLIB` command for
 `@executable_path/librsmacfixes.dylib` to its x86_64 slice, using the zeroed space after the
-existing load commands. Weak: a missing library is skipped by dyld. The executable is copied to
-`Rocksmith2014.rs-mac-fixes-backup` before its first change. Uninstalling removes the command,
+existing load commands (a code-signed executable is refused, since the change would break its
+signature). Weak: a missing library is skipped by dyld. Before the command is added, the executable
+is copied to `Rocksmith2014.rs-mac-fixes-backup`; an existing backup that no longer matches (say,
+after a game update) is replaced. Uninstalling removes the command,
 moves any later commands back and zeroes the freed bytes, so the executable is byte-identical to
 the original; the backup is left in place.
 

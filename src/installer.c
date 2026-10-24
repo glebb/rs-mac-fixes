@@ -3,7 +3,8 @@
 //
 // install    writes the library next to the game executable and adds a weak load command for
 //            it to the executable's x86_64 code (weak: if the library is missing, the game just
-//            starts without it). The executable is backed up once, before the first change.
+//            starts without it). The executable is backed up before the change (the backup is
+//            replaced if the executable has changed since, e.g. after a game update).
 // uninstall  removes that load command and the library; nothing else in the executable changes.
 // status     shows what is installed.
 // report     writes rs-mac-fixes-report.txt to the Desktop for bug reports: system, game and
@@ -12,6 +13,7 @@
 // Run without arguments (e.g. double-clicked in Finder) it shows the status and asks.
 // The game folder is found in the Steam libraries; --game <folder> overrides. If it isn't found
 // and this runs in a terminal, it asks for the folder (drag and drop from Finder works).
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <libproc.h>
@@ -54,16 +56,19 @@ static int is_game_dir(const char *dir) {
     return access(p, F_OK) == 0;
 }
 
+// The path is resolved, so it compares equal to the running game's (see game_running).
 static void set_game(const char *dir) {
-    snprintf(g_macos, sizeof g_macos, "%s/" EXE_IN_APP, dir);
+    char real[PATH_MAX];
+    snprintf(g_macos, sizeof g_macos, "%s/" EXE_IN_APP, realpath(dir, real) ? real : dir);
     snprintf(g_exe, sizeof g_exe, "%s/Rocksmith2014", g_macos);
 }
 
 // Accepts the game folder, Rocksmith2014.app, its Contents/MacOS folder or the executable, so
-// whatever the user drags in from Finder works.
+// whatever the user drags in from Finder works. A relative path (such as Rocksmith2014.app) is
+// made absolute first, so the endings below match.
 static int use_game_path(const char *path) {
     char p[PATH_MAX];
-    snprintf(p, sizeof p, "%s", path);
+    if (!realpath(path, p)) snprintf(p, sizeof p, "%s", path);
     size_t n = strlen(p);
     while (n > 1 && p[n - 1] == '/') p[--n] = 0;
     static const char *tails[] = {"/Rocksmith2014.app/Contents/MacOS/Rocksmith2014", "/Rocksmith2014.app/Contents/MacOS",
@@ -76,8 +81,7 @@ static int use_game_path(const char *path) {
         }
     }
     if (!is_game_dir(p)) return 0;
-    char real[PATH_MAX];
-    set_game(realpath(p, real) ? real : p);
+    set_game(p);
     return 1;
 }
 
@@ -200,10 +204,12 @@ static int game_running(void) {
 
 // ---------------------------------------------------------------- files
 
+// On failure errno says why (EIO for an empty, huge or short-read file).
 static uint8_t *read_file(const char *path, size_t *len) {
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
     uint8_t *d = NULL;
+    errno = 0;
     if (fseeko(f, 0, SEEK_END) == 0) {
         off_t n = ftello(f);
         if (n > 0 && n < (1 << 30) && fseeko(f, 0, SEEK_SET) == 0 && (d = malloc((size_t)n)) &&
@@ -214,12 +220,15 @@ static uint8_t *read_file(const char *path, size_t *len) {
             d = NULL;
         }
     }
+    int err = errno ? errno : EIO;  // set only by the call that failed, since it was cleared above
     fclose(f);
+    if (!d) errno = err;
     return d;
 }
 
 // Writes to a temporary file in the same folder and renames it over the target, so the target
-// is never half-written (and a loaded copy is never overwritten in place).
+// is never half-written (and a loaded copy is never overwritten in place). On failure errno is
+// that of the step that failed, not of the cleanup.
 static int write_atomic(const char *path, const void *data, size_t len, mode_t mode) {
     char tmp[PATH_MAX];
     snprintf(tmp, sizeof tmp, "%s.tmp-rs-mac-fixes", path);
@@ -227,31 +236,29 @@ static int write_atomic(const char *path, const void *data, size_t len, mode_t m
     if (fd < 0) return -1;
     const uint8_t *p = data;
     size_t left = len;
+    int err = 0;
     while (left) {
         ssize_t w = write(fd, p, left);
-        if (w <= 0) break;
+        if (w <= 0) {
+            err = w < 0 ? errno : EIO;
+            break;
+        }
         p += w, left -= (size_t)w;
     }
-    int ok = left == 0 && fchmod(fd, mode) == 0 && fsync(fd) == 0;
-    ok = close(fd) == 0 && ok;
-    if (!ok || rename(tmp, path)) {
+    if (!err && (fchmod(fd, mode) || fsync(fd))) err = errno;
+    if (close(fd) && !err) err = errno;
+    if (!err && rename(tmp, path)) err = errno;
+    if (err) {
         unlink(tmp);
+        errno = err;
         return -1;
     }
     return 0;
 }
 
-static int copy_file(const char *from, const char *to) {
-    size_t len = 0;
-    uint8_t *d = read_file(from, &len);
+static mode_t file_mode(const char *path, mode_t otherwise) {
     struct stat st;
-    if (!d || stat(from, &st)) {
-        free(d);
-        return -1;
-    }
-    int r = write_atomic(to, d, len, st.st_mode & 07777);
-    free(d);
-    return r;
+    return stat(path, &st) == 0 ? (st.st_mode & 07777) : otherwise;
 }
 
 // ---------------------------------------------------------------- Mach-O load commands
@@ -264,16 +271,28 @@ typedef struct {
     size_t ours, ours_size;      // our load command (offset in file), if present
     size_t first_section;        // file offset of the first section's data (end of free space)
     uint64_t text_size;
+    int signed_exe;              // has an LC_CODE_SIGNATURE, which a new load command would break
 } macho;
 
 static uint32_t be32(uint32_t v) { return __builtin_bswap32(v); }
 
+// Whether a dylib load command names exactly LOAD_PATH (the name must end inside the command).
+static int is_ours(const struct dylib_command *dc) {
+    uint32_t off = dc->dylib.name.offset;
+    if (off < sizeof *dc || off >= dc->cmdsize) return 0;
+    const char *name = (const char *)dc + off;
+    size_t max = dc->cmdsize - off, n = strnlen(name, max);
+    return n < max && n == strlen(LOAD_PATH) && !memcmp(name, LOAD_PATH, n);
+}
+
 static int parse(macho *m) {
     m->base = 0;
+    if (m->len < sizeof(uint32_t)) return -1;
     uint32_t magic = *(uint32_t *)m->data;
     if (magic == FAT_CIGAM) {  // fat headers are big-endian
         struct fat_header *fh = (void *)m->data;
         struct fat_arch *fa = (void *)(fh + 1);
+        if (m->len < sizeof *fh) return -1;
         uint32_t n = be32(fh->nfat_arch);
         int found = 0;
         for (uint32_t i = 0; i < n && (uint8_t *)(fa + i + 1) <= m->data + m->len; i++)
@@ -283,29 +302,31 @@ static int parse(macho *m) {
             }
         if (!found) return -1;
     }
-    if (m->base + sizeof(struct mach_header_64) > m->len) return -1;
+    if (m->base > m->len || m->len - m->base < sizeof(struct mach_header_64)) return -1;
     m->mh = (void *)(m->data + m->base);
     if (m->mh->magic != MH_MAGIC_64 || m->mh->cputype != CPU_TYPE_X86_64) return -1;
-    if (m->base + sizeof *m->mh + m->mh->sizeofcmds > m->len) return -1;
+    size_t end = m->base + sizeof *m->mh + m->mh->sizeofcmds;  // end of the load commands
+    if (end > m->len) return -1;
     m->ours = m->ours_size = 0;
     m->first_section = (size_t)-1;
     m->text_size = 0;
+    m->signed_exe = 0;
     size_t p = m->base + sizeof *m->mh;
     for (uint32_t i = 0; i < m->mh->ncmds; i++) {
+        if (end - p < sizeof(struct load_command)) return -1;
         struct load_command *lc = (void *)(m->data + p);
-        if (lc->cmdsize < sizeof *lc || p + lc->cmdsize > m->base + sizeof *m->mh + m->mh->sizeofcmds) return -1;
-        if (lc->cmd == LC_LOAD_WEAK_DYLIB || lc->cmd == LC_LOAD_DYLIB) {
-            struct dylib_command *dc = (void *)lc;
-            const char *name = (const char *)lc + dc->dylib.name.offset;
-            if (dc->dylib.name.offset < lc->cmdsize &&
-                !strncmp(name, LOAD_PATH, lc->cmdsize - dc->dylib.name.offset)) {
-                m->ours = p;
-                m->ours_size = lc->cmdsize;
-            }
+        if (lc->cmdsize < sizeof *lc || lc->cmdsize > end - p) return -1;
+        if (lc->cmd == LC_CODE_SIGNATURE) m->signed_exe = 1;
+        if ((lc->cmd == LC_LOAD_WEAK_DYLIB || lc->cmd == LC_LOAD_DYLIB) && lc->cmdsize >= sizeof(struct dylib_command) &&
+            is_ours((struct dylib_command *)lc)) {
+            m->ours = p;
+            m->ours_size = lc->cmdsize;
         }
         if (lc->cmd == LC_SEGMENT_64) {
             struct segment_command_64 *sc = (void *)lc;
-            if (!strcmp(sc->segname, "__TEXT")) m->text_size = sc->vmsize;
+            if (lc->cmdsize < sizeof *sc || sc->nsects > (lc->cmdsize - sizeof *sc) / sizeof(struct section_64))
+                return -1;
+            if (!strncmp(sc->segname, "__TEXT", sizeof sc->segname)) m->text_size = sc->vmsize;
             struct section_64 *sec = (void *)(sc + 1);
             for (uint32_t s = 0; s < sc->nsects; s++)
                 if (sec[s].offset && m->base + sec[s].offset < m->first_section)
@@ -320,7 +341,7 @@ static int add_command(macho *m) {
     size_t name = strlen(LOAD_PATH) + 1;
     size_t size = (sizeof(struct dylib_command) + name + 7) / 8 * 8;
     size_t at = m->base + sizeof *m->mh + m->mh->sizeofcmds;
-    if (m->first_section == (size_t)-1 || at + size > m->first_section) return -1;
+    if (m->first_section == (size_t)-1 || at + size > m->first_section || at + size > m->len) return -1;
     for (size_t i = 0; i < size; i++)
         if (m->data[at + i]) return -1;  // not free space after all
     struct dylib_command *dc = (void *)(m->data + at);
@@ -359,10 +380,23 @@ static int load_exe(macho *m) {
     return 0;
 }
 
-static int save_exe(macho *m) {
-    struct stat st;
-    mode_t mode = stat(g_exe, &st) == 0 ? (st.st_mode & 07777) : 0755;
-    return write_atomic(g_exe, m->data, m->len, mode);
+static int save_exe(macho *m) { return write_atomic(g_exe, m->data, m->len, file_mode(g_exe, 0755)); }
+
+// The backup holds the executable as it was before the fixes changed it. It is refreshed when it
+// no longer matches (Steam replaced the executable since, for example after a game update).
+static int backup_exe(const macho *m, const char *backup) {
+    size_t len = 0;
+    uint8_t *old = read_file(backup, &len);
+    int had = old != NULL, same = old && len == m->len && !memcmp(old, m->data, len);
+    free(old);
+    if (same) return 0;
+    if (write_atomic(backup, m->data, m->len, file_mode(g_exe, 0755))) {
+        printf("Can't back up the executable to %s: %s\n", backup, strerror(errno));
+        return -1;
+    }
+    printf("%s %s\n", had ? "Updated the backup of the executable (it had changed since):" : "Backed up the executable to",
+           backup);
+    return 0;
 }
 
 // ---------------------------------------------------------------- commands
@@ -393,6 +427,12 @@ static int install(void) {
     if (load_exe(&m)) return 1;
     if (m.text_size != KNOWN_TEXT_SIZE)
         printf("Note: this game build differs from the one the fixes were made for; they will stay inactive.\n");
+    if (!m.ours && m.signed_exe) {
+        printf("The executable is code signed, and adding the load command would break its signature;\n"
+               "nothing was changed. (The fixes were made for the unsigned Steam build.)\n");
+        free(m.data);
+        return 1;
+    }
     char lib[PATH_MAX], backup[PATH_MAX];
     lib_path(lib, sizeof lib);
     if (write_atomic(lib, librsmacfixes_dylib, librsmacfixes_dylib_len, 0755)) {
@@ -407,25 +447,21 @@ static int install(void) {
         return 0;
     }
     snprintf(backup, sizeof backup, "%s" BACKUP_SUFFIX, g_exe);
-    if (access(backup, F_OK) != 0) {
-        if (copy_file(g_exe, backup)) {
-            printf("Can't back up the executable to %s: %s\n", backup, strerror(errno));
-            free(m.data);
-            return 1;
-        }
-        printf("Backed up the executable to %s\n", backup);
+    if (backup_exe(&m, backup)) {
+        free(m.data);
+        return 1;
     }
     if (add_command(&m)) {
         printf("No room for another load command in the executable; nothing changed in it.\n");
         free(m.data);
         return 1;
     }
-    int r = save_exe(&m);
-    free(m.data);
-    if (r) {
+    if (save_exe(&m)) {
         printf("Can't write %s: %s\n", g_exe, strerror(errno));
+        free(m.data);
         return 1;
     }
+    free(m.data);
     printf("The game now loads the fixes. Start it from Steam as usual.\n");
     return 0;
 }
@@ -462,11 +498,15 @@ static int uninstall(void) {
 // ---------------------------------------------------------------- report
 
 // Writes s with the home folder shown as ~, so reports can be shared without the user name.
+// Only whole path components match: /Users/ann is not replaced in /Users/anna.
 static void put_tilde(FILE *out, const char *s) {
     const char *home = getenv("HOME");
     size_t hn = home ? strlen(home) : 0;
+    while (hn > 1 && home[hn - 1] == '/') hn--;
     while (*s) {
-        if (hn > 1 && !strncmp(s, home, hn)) {
+        // s[hn] is only read once s is known to be at least hn characters long.
+        if (hn > 1 && !strncmp(s, home, hn) && !isalnum((unsigned char)s[hn]) && s[hn] != '.' && s[hn] != '_' &&
+            s[hn] != '-') {
             fputc('~', out);
             s += hn;
         } else {
@@ -524,7 +564,7 @@ static int64_t report_exe(FILE *out, const char *lib) {
     macho m;
     m.data = read_file(g_exe, &m.len);
     if (!m.data || m.len < 8) {
-        field(out, "", "can't read: %s", strerror(errno));
+        field(out, "", "can't read: %s", m.data ? "too short" : strerror(errno));
         free(m.data);
         return -1;
     }
@@ -585,10 +625,14 @@ static void report_lib(FILE *out, const char *lib, int64_t required) {
     int64_t provided = -1;
     const struct mach_header_64 *mh = (const void *)d;
     if (d && len >= sizeof *mh && mh->magic == MH_MAGIC_64 && sizeof *mh + mh->sizeofcmds <= len) {
-        const uint8_t *p = d + sizeof *mh;
-        for (uint32_t i = 0; i < mh->ncmds && provided < 0; i++, p += ((const struct load_command *)p)->cmdsize)
-            if (((const struct load_command *)p)->cmd == LC_ID_DYLIB)
+        const uint8_t *p = d + sizeof *mh, *end = p + mh->sizeofcmds;
+        for (uint32_t i = 0; i < mh->ncmds && provided < 0; i++) {
+            const struct load_command *lc = (const void *)p;
+            if ((size_t)(end - p) < sizeof *lc || lc->cmdsize < sizeof *lc || lc->cmdsize > (size_t)(end - p)) break;
+            if (lc->cmd == LC_ID_DYLIB && lc->cmdsize >= sizeof(struct dylib_command))
                 provided = ((const struct dylib_command *)p)->dylib.compatibility_version;
+            p += lc->cmdsize;
+        }
     }
     free(d);
     field(out, "Library:", "%lld bytes, written %s, %s", (long long)st.st_size, when(st.st_mtime, t, sizeof t),
