@@ -471,6 +471,8 @@ static void key_hook(const char *name, uint64_t addr, void *target) {
     logline("hooked %s at 0x%llx: %s", name, addr, r ? "FAILED" : "ok");
 }
 
+#include <mach/mach_vm.h>
+#include "practice.inc"
 static void *worker(void *arg) {
     (void)arg;
     // Wait for the start routine to decrypt the code (it runs right after library init).
@@ -502,6 +504,7 @@ static void *worker(void *arg) {
         log_mismatch(&kd);
         log_mismatch(&ku);
     }
+    practice_start();
     pthread_t t;
     pthread_create(&t, NULL, stats, NULL);
     pthread_detach(t);
@@ -640,6 +643,9 @@ __attribute__((constructor)) static void init(void) {
     }
     g_slide = (intptr_t)h - (intptr_t)0x100000000;
     logline("loaded; image at %p", (void *)h);
+    skip_intro = enabled(dir, "skip_intro");
+    auto_start = enabled(dir, "auto_start");
+    quick_exit = enabled(dir, "quick_exit");
     g_prio_fix = 1;
     pthread_t t;
     pthread_create(&t, NULL, worker, NULL);
