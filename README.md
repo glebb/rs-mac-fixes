@@ -68,6 +68,44 @@ breaks. Run the installer again to get them back.
 - If your game build is different from the one the fixes were made for, they stay inactive
   and the game runs as before. The installer warns about this.
 
+## Practice shortcuts (experimental, Intel Mac game)
+
+Build with `./build.sh`. With Rocksmith closed, run `./build/rs-mac-fixes install`.
+All three options default to off. Enable any combination by creating the corresponding
+empty files before starting Rocksmith.
+
+```sh
+prefs="$HOME/Library/Application Support/rs-mac-fixes"
+mkdir -p "$prefs"
+touch "$prefs/skip_intro" "$prefs/auto_start" "$prefs/quick_exit"
+```
+
+- **skip_intro** lets the game load its intro model and finish the boot steps before
+  ending playback. A short blank screen during loading is expected.
+- **auto_start** presses Return on the title and highlighted profile, then Escape on
+  Uplay login and once on a selection dialog within five seconds of that login.
+  Use only with a configured profile. The highlighted profile may differ from the
+  last one used. This does not disable networking or shorten connection timeouts.
+  The autosave warning runs normally. Return retries on the title screen up to eight total attempts while focused. Other keys are sent once.
+  If a prompt stays up, continue manually. Automation ends at the main menu or after
+  two minutes.
+- **quick_exit** requests normal engine shutdown with **Command–Option–E** at the
+  main menu. Wait for saving to finish first. This leaves UPLAY in the menu and
+  does not force termination or accelerate Steam sync. With this option enabled,
+  the shutdown guard leaves outstanding JSON tables for macOS to reclaim at process
+  exit. If the guard cannot be installed the shortcut stays disabled.
+
+Move any option file out of that folder and restart to disable it. For testing,
+enable one option at a time and inspect `practice:` lines in `rs-mac-fixes.log`
+in the same directory. Check that the shortcut does nothing during a song and
+that your profile loads normally after quitting. No changes to PSARC files are needed.
+
+Run the standalone decision tests with
+`mkdir -p build && clang -Wall -Wextra tests/practice.c -o build/test-practice && build/test-practice`.
+The runtime bindings use the [Mac x64 maps](https://github.com/bbelgg/rs-rearmed/tree/3e5a839/tools/targets/mac-x64)
+and the [profile automation](https://github.com/glebb/rearmed-mods/blob/e65d0dc/src/mod_autoload.c)
+as references.
+
 ## Settings
 
 Settings are files in `~/Library/Application Support/rs-mac-fixes/` (in Finder: Go → Go to
